@@ -1,3 +1,6 @@
+[reload]
+success = "MiniCommands reloaded."
+
 [[commands]]
 name = "hello"
 

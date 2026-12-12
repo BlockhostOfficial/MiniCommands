@@ -26,13 +26,13 @@ public class MiniCommandRegistration implements RawCommand {
         CommandSource source = invocation.source();
         String alias = invocation.alias();
 
-        if (!plugin.getCommandMap().containsKey(alias)) {
+        var command = plugin.getReply(alias);
+        if (command == null) {
             source.sendMessage(
                     Component.text(String.format("Unknown message %s", alias), NamedTextColor.RED));
             return;
         }
 
-        var command = plugin.getCommandMap().get(alias);
         var server = "default";
         var locale = Locale.ENGLISH;
         var premium = true;

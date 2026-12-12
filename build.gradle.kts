@@ -33,7 +33,7 @@ spotbugs {
 }
 
 group = "net.blockhost"
-version = "1.0.1"
+version = "1.0.2"
 
 repositories {
     mavenCentral()
@@ -56,8 +56,10 @@ dependencies {
     rewrite("org.openrewrite.recipe:rewrite-migrate-java:3.42.1")
     rewrite("org.openrewrite.recipe:rewrite-rewrite:0.30.0")
 
-    compileOnly("com.velocitypowered:velocity-api:4.3.1")
-    annotationProcessor("com.velocitypowered:velocity-api:4.3.1")
+    val velocityApi = "com.velocitypowered:velocity-api:4.3.1"
+    compileOnly(velocityApi)
+    annotationProcessor(velocityApi)
+    testImplementation(velocityApi)
 
     compileOnly("net.kyori:adventure-text-minimessage:5.2.0")
     compileOnly("io.github.miniplaceholders:miniplaceholders-api:3.2.0")
@@ -66,8 +68,18 @@ dependencies {
     annotationProcessor("org.projectlombok:lombok:1.18.48")
 }
 
-tasks {
-    runVelocity {
-        velocityVersion("3.2.0-SNAPSHOT")
-    }
+val reloadTest = tasks.register<JavaExec>("reloadTest") {
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass = "net.blockhost.minicommands.MiniCommandReloadTest"
+    systemProperty("java.io.tmpdir", temporaryDir.absolutePath)
+}
+
+tasks.test {
+    // The dependency-free test runner executes this class.
+    exclude("**/MiniCommandReloadTest*.class")
+    dependsOn(reloadTest)
+}
+
+tasks.runVelocity {
+    velocityVersion("4.3.1")
 }

@@ -1,6 +1,8 @@
 # MiniCommands
 Create custom text commands on velocity.
 
+Edit `plugins/minicommands/config.toml` and run `minicommands reload` from the proxy console or as staff with the `minicommands.reload` permission. This updates replies, command names, and any `aliases` listed in each command. A config error leaves the previous commands active and reports the error to the sender and proxy log. The optional `[reload]` table's `success` setting controls the confirmation text.
+
 ## Contributing and support
 
 Read [the contribution guide](CONTRIBUTING.md) for development and review.
