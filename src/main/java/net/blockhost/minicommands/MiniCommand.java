@@ -18,15 +18,20 @@ import net.kyori.adventure.text.format.NamedTextColor;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Formatter;
+import java.util.IllegalFormatException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -42,13 +47,17 @@ import java.util.logging.Logger;
 )
 public class MiniCommand {
     private static final String ADMIN_COMMAND = "minicommands";
+    private static final Toml DEFAULT_CONFIG = readDefaultConfig();
+    private static final ReplyConfig EMPTY_CONFIG = new ReplyConfig(Map.of(), readMessages(Map.of(), error -> {
+        throw error;
+    }));
 
     @Getter
     private final ProxyServer server;
     private final Logger logger;
     private final Path dataDirectory;
     private final MiniCommandRegistration replyCommand = new MiniCommandRegistration(this);
-    private volatile Map<String, CommandReply> replies = Map.of();
+    private volatile ReplyConfig replyConfig = EMPTY_CONFIG;
 
     @Inject
     public MiniCommand(ProxyServer server, Logger logger, @DataDirectory Path dataDirectory) {
@@ -57,7 +66,7 @@ public class MiniCommand {
         this.dataDirectory = dataDirectory;
     }
 
-    @Subscribe
+    @Subscribe(priority = Short.MIN_VALUE)
     public void onProxyInitialization(ProxyInitializeEvent e) {
         var manager = server.getCommandManager();
         var admin = new BrigadierCommand(BrigadierCommand.literalArgumentBuilder(ADMIN_COMMAND)
@@ -74,18 +83,18 @@ public class MiniCommand {
                     Files.copy(stream, configPath);
                 }
             }
-            loadConfig();
+            loadConfig(true);
         } catch (IOException | RuntimeException ex) {
-            logger.log(Level.SEVERE, "Could not load config.toml: " + ex.getMessage());
+            logger.log(Level.SEVERE, "Could not load config.toml: " + describeError(ex), ex);
         }
     }
 
     private int reload(CommandSource source) {
         String success;
         try {
-            success = loadConfig();
+            success = loadConfig(false);
         } catch (IOException | RuntimeException ex) {
-            String error = Objects.toString(ex.getMessage(), ex.getClass().getSimpleName());
+            String error = describeError(ex);
             logger.log(Level.WARNING, "Could not reload config.toml: " + error);
             source.sendMessage(Component.text(error, NamedTextColor.RED));
             return 0;
@@ -94,21 +103,41 @@ public class MiniCommand {
         return 1;
     }
 
-    private synchronized String loadConfig() throws IOException {
+    private synchronized String loadConfig(boolean startup) throws IOException {
         var config = new Toml().read(Files.readString(dataDirectory.resolve("config.toml"))).toMap();
-        var next = readReplies(config.getOrDefault("commands", List.of()));
-        String success = readReloadSuccess(config);
+        var messages = readMessages(config, error -> {
+            if (!startup) {
+                throw error;
+            }
+            logger.warning(error.getMessage() + " (using bundled defaults)");
+        });
+        String success = readText(optionalTable(config, "reload"), "reload", "success");
+        Map<String, String> skipped = new LinkedHashMap<>();
+        BiConsumer<String, String> onClash = (alias, reason) -> {
+            if (!startup) {
+                throw new IllegalArgumentException(reason);
+            }
+            skipped.put(alias, reason);
+        };
+        var next = readReplies(config.getOrDefault("commands", List.of()), onClash);
 
         var manager = server.getCommandManager();
         List<CommandMeta> additions = new ArrayList<>();
-        for (String alias : next.keySet()) {
-            if (!replies.containsKey(alias)) {
-                if (manager.hasCommand(alias)) {
-                    throw new IllegalArgumentException("Command already registered on the proxy: " + alias);
+        for (var aliases = next.keySet().iterator(); aliases.hasNext();) {
+            String alias = aliases.next();
+            if (manager.hasCommand(alias)) {
+                var meta = manager.getCommandMeta(alias);
+                if (meta != null && this.equals(meta.getPlugin())) {
+                    continue;
                 }
+                // If this label was also duplicated in the file, report why it could not register at all.
+                onClash.accept(alias, "Command already registered on the proxy: " + alias);
+                aliases.remove();
+            } else {
                 additions.add(manager.metaBuilder(alias).plugin(this).build());
             }
         }
+        skipped.values().forEach(reason -> logger.warning(reason + " (skipped)"));
 
         // Prepare new aliases before removing old ones so a rejected registration can be rolled back.
         List<CommandMeta> added = new ArrayList<>();
@@ -122,38 +151,41 @@ public class MiniCommand {
             throw ex;
         }
 
-        for (String alias : replies.keySet()) {
+        for (String alias : replyConfig.replies().keySet()) {
             if (!next.containsKey(alias)) {
                 var meta = manager.getCommandMeta(alias);
                 if (meta != null && this.equals(meta.getPlugin())) {
+                    boolean wasRegistered = manager.hasCommand(alias);
                     manager.unregister(meta);
+                    if (wasRegistered && !manager.hasCommand(alias)) {
+                        logger.log(Level.INFO, "Unregistered command " + alias);
+                    }
                 }
-                logger.log(Level.INFO, "Unregistered command " + alias);
             }
         }
-        replies = Map.copyOf(next);
+        replyConfig = new ReplyConfig(Map.copyOf(next), messages);
         for (String alias : next.keySet()) {
             logger.log(Level.INFO, "Defined command " + alias);
         }
         return success;
     }
 
-    CommandReply getReply(String alias) {
-        var reply = replies.get(alias);
-        if (reply != null) {
-            return reply;
+    ReplyConfig getReplyConfig(String alias) {
+        var current = replyConfig;
+        if (current.replies().containsKey(alias)) {
+            return current;
         }
         // A newly registered alias can be invoked before the reload publishes its reply.
         synchronized (this) {
-            return replies.get(alias);
+            return replyConfig;
         }
     }
 
-    private static Map<String, CommandReply> readReplies(Object value) {
+    private static Map<String, CommandReply> readReplies(Object value, BiConsumer<String, String> onClash) {
         if (!(value instanceof List<?> commands)) {
             throw new IllegalArgumentException("commands must be an array of tables");
         }
-        Map<String, CommandReply> result = new LinkedHashMap<>();
+        List<ConfiguredCommand> configured = new ArrayList<>();
         for (int i = 0; i < commands.size(); i++) {
             String path = "commands[" + i + "]";
             var command = requireTable(commands.get(i), path);
@@ -161,24 +193,34 @@ public class MiniCommand {
             var messages = readTable(command.get("servers"), path + ".servers", (languages, serverPath) ->
                     readTable(languages, serverPath, (variants, languagePath) ->
                             readTable(variants, languagePath, MiniCommand::readStrings)));
-            var reply = new CommandReply(messages);
-            addReply(result, name, reply);
-            if (command.containsKey("aliases")) {
-                for (String alias : readStrings(command.get("aliases"), path + ".aliases")) {
-                    addReply(result, alias, reply);
-                }
+            var aliases = command.containsKey("aliases")
+                    ? readStrings(command.get("aliases"), path + ".aliases") : List.<String>of();
+            configured.add(new ConfiguredCommand(name, aliases, new CommandReply(messages)));
+        }
+
+        // A primary name takes precedence over an alias, regardless of their order in the file.
+        Map<String, CommandReply> result = new LinkedHashMap<>();
+        for (var command : configured) {
+            addReply(result, command.name(), command.reply(), onClash);
+        }
+        for (var command : configured) {
+            for (String alias : command.aliases()) {
+                addReply(result, alias, command.reply(), onClash);
             }
         }
         return result;
     }
 
-    private static void addReply(Map<String, CommandReply> replies, String name, CommandReply reply) {
+    private static void addReply(Map<String, CommandReply> replies, String name, CommandReply reply,
+                                 BiConsumer<String, String> onClash) {
         String alias = name.toLowerCase(Locale.ENGLISH);
         if (alias.isEmpty() || alias.startsWith("/") || alias.chars().anyMatch(Character::isWhitespace)) {
             throw new IllegalArgumentException("Invalid command name or alias: " + name);
         }
-        if (alias.equals(ADMIN_COMMAND) || replies.putIfAbsent(alias, reply) != null) {
-            throw new IllegalArgumentException("Duplicate or reserved command name or alias: " + name);
+        if (alias.equals(ADMIN_COMMAND)) {
+            onClash.accept(alias, "Reserved command name or alias: " + name);
+        } else if (replies.putIfAbsent(alias, reply) != null) {
+            onClash.accept(alias, "Duplicate command name or alias: " + name);
         }
     }
 
@@ -212,21 +254,64 @@ public class MiniCommand {
         throw new IllegalArgumentException(path + " must be a string");
     }
 
-    private static String readReloadSuccess(Map<String, Object> config) throws IOException {
-        if (config.containsKey("reload")) {
-            var reload = requireTable(config.get("reload"), "reload");
-            if (reload.containsKey("success")) {
-                return requireString(reload.get("success"), "reload.success");
-            }
+    private static Messages readMessages(Map<String, Object> config, Consumer<IllegalArgumentException> onError) {
+        Map<?, ?> messages = Map.of();
+        try {
+            messages = optionalTable(config, "messages");
+        } catch (IllegalArgumentException ex) {
+            onError.accept(ex);
         }
+        return new Messages(readMessage(messages, "unknown_message", onError),
+                readMessage(messages, "missing_translation", onError), readMessage(messages, "console_name", onError));
+    }
+
+    private static String readMessage(Map<?, ?> messages, String key, Consumer<IllegalArgumentException> onError) {
+        try {
+            String text = readText(messages, "messages", key);
+            if (key.equals("unknown_message")) {
+                try (var formatter = new Formatter()) {
+                    formatter.format(text, "command");
+                }
+            }
+            return text;
+        } catch (IllegalFormatException ex) {
+            onError.accept(new IllegalArgumentException("Invalid messages." + key + ": " + ex.getMessage(), ex));
+        } catch (IllegalArgumentException ex) {
+            onError.accept(ex);
+        }
+        return DEFAULT_CONFIG.getString("messages." + key);
+    }
+
+    private static Map<?, ?> optionalTable(Map<String, Object> config, String name) {
+        return config.containsKey(name) ? requireTable(config.get(name), name) : Map.of();
+    }
+
+    private static String readText(Map<?, ?> table, String tableName, String key) {
+        String path = tableName + "." + key;
+        return table.containsKey(key) ? requireString(table.get(key), path) : DEFAULT_CONFIG.getString(path);
+    }
+
+    private static String describeError(Exception ex) {
+        return ex instanceof IOException ? ex.toString() : Objects.toString(ex.getMessage(), ex.getClass().getSimpleName());
+    }
+
+    private static Toml readDefaultConfig() {
         try (InputStream stream = defaultConfig()) {
-            return new Toml().read(stream).getString("reload.success");
+            return new Toml().read(stream);
+        } catch (IOException ex) {
+            throw new UncheckedIOException(ex);
         }
     }
 
     private static InputStream defaultConfig() {
         return Objects.requireNonNull(MiniCommand.class.getResourceAsStream("/config.toml"));
     }
+
+    private record ConfiguredCommand(String name, List<String> aliases, CommandReply reply) {}
+
+    record ReplyConfig(Map<String, CommandReply> replies, Messages messages) {}
+
+    record Messages(String unknownMessage, String missingTranslation, String consoleName) {}
 
     // <server -> <locale -> <premium/cracked -> lines>>>
     record CommandReply(Map<String, Map<String, Map<String, List<String>>>> messages) {

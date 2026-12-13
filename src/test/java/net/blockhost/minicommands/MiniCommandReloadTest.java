@@ -52,10 +52,19 @@ public final class MiniCommandReloadTest {
             """;
 
     public static void main(String[] args) throws Exception {
-        Map<String, TestCase> cases = Map.of(
-                "swapsReply", MiniCommandReloadTest::swapsReply,
-                "updatesRegisteredCommands", MiniCommandReloadTest::updatesRegisteredCommands,
-                "keepsCommandsOnError", MiniCommandReloadTest::keepsCommandsOnError);
+        Map<String, TestCase> cases = Map.ofEntries(
+                Map.entry("swapsReply", MiniCommandReloadTest::swapsReply),
+                Map.entry("updatesRegisteredCommands", MiniCommandReloadTest::updatesRegisteredCommands),
+                Map.entry("keepsCommandsOnError", MiniCommandReloadTest::keepsCommandsOnError),
+                Map.entry("skipsAliasMatchingName", MiniCommandReloadTest::skipsAliasMatchingName),
+                Map.entry("skipsForeignName", MiniCommandReloadTest::skipsForeignName),
+                Map.entry("skipsDuplicateName", MiniCommandReloadTest::skipsDuplicateName),
+                Map.entry("skipsDuplicateForeignName", MiniCommandReloadTest::skipsDuplicateForeignName),
+                Map.entry("skipsReservedName", MiniCommandReloadTest::skipsReservedName),
+                Map.entry("reloadsMessages", MiniCommandReloadTest::reloadsMessages),
+                Map.entry("startsWithInvalidMessages", MiniCommandReloadTest::startsWithInvalidMessages),
+                Map.entry("logsStartupFailure", MiniCommandReloadTest::logsStartupFailure),
+                Map.entry("logsOnlyOwnedRemovals", MiniCommandReloadTest::logsOnlyOwnedRemovals));
         for (String name : args.length == 0 ? cases.keySet() : List.of(args)) {
             try (Fixture fixture = new Fixture()) {
                 cases.get(name).run(fixture);
@@ -65,10 +74,11 @@ public final class MiniCommandReloadTest {
     }
 
     private static void swapsReply(Fixture fixture) throws Exception {
+        fixture.start(SHOP.replace("Open shop", "Open shop <name>") + DISCORD);
         check(fixture.executeReply("shop").stream().anyMatch(reply -> hasUrl(reply, "https://old.example.test")),
                 "initial shop URL missing");
         fixture.write(SHOP.replace("old.example.test", "new.example.test").replace("Hi <name>", "New <name>")
-                + "\n[reload]\nsuccess = \"Config updated\"\n");
+                + "\n[reload]\nsuccess = \"Config updated\"\n[messages]\nconsole_name = \"Proxy\"\n");
         try {
             fixture.reload(new Recipient(Tristate.FALSE));
             throw new AssertionError("reload is visible to an unprivileged source");
@@ -89,15 +99,17 @@ public final class MiniCommandReloadTest {
                     check(staff.text().equals(List.of("Config updated")), "reload did not reread confirmation text");
                 } else {
                     check(hasUrl(message, "https://old.example.test"), "an in-flight reply mixed configs");
+                    check(plain(message).equals("Open shop Console"), "an in-flight reply changed the console name");
                 }
             }
         });
         var after = fixture.executeReply("shop");
-        check(plain(after.getFirst()).equals("New Console"), "new reply or name placeholder missing");
+        check(plain(after.getFirst()).equals("New Proxy"), "new reply or name placeholder missing");
         check(hasUrl(after.getLast(), "https://new.example.test"), "reply still has the old URL");
     }
 
     private static void updatesRegisteredCommands(Fixture fixture) throws Exception {
+        fixture.start(SHOP + DISCORD);
         check(fixture.registered("discord"), "discord was not initially registered");
         fixture.write(SHOP.replace("\"buy\"", "\"store\"") + DISCORD.replace("discord", "website"));
         var console = new Console();
@@ -112,6 +124,7 @@ public final class MiniCommandReloadTest {
     }
 
     private static void keepsCommandsOnError(Fixture fixture) throws Exception {
+        fixture.start(SHOP + DISCORD);
         var oldShop = fixture.executeReply("shop");
         var oldCommands = Set.copyOf(fixture.commands.keySet());
         for (String invalid : List.of("[commands.servers.default\n", """
@@ -133,6 +146,151 @@ public final class MiniCommandReloadTest {
             check(fixture.commands.keySet().equals(oldCommands), "bad config changed registrations");
             check(fixture.executeReply("shop").equals(oldShop), "bad config changed replies");
         }
+    }
+
+    private static void skipsAliasMatchingName(Fixture fixture) throws Exception {
+        String config = SHOP.replace("\"buy\"", "\"buy\", \"dIsCoRd\"") + DISCORD;
+        fixture.start(config);
+        check(fixture.executeReply("buy").equals(fixture.executeReply("shop")), "buy did not keep the shop reply");
+        check(plain(fixture.executeReply("discord").getFirst()).equals("Discord"), "alias hid the discord command");
+        checkClash(fixture, config, "dIsCoRd", "Duplicate");
+    }
+
+    private static void skipsForeignName(Fixture fixture) throws Exception {
+        String config = SHOP + DISCORD;
+        fixture.start(config, "shop");
+        check(plain(fixture.executeReply("shop").getFirst()).equals("Foreign shop"), "foreign command was replaced");
+        check(plain(fixture.executeReply("buy").getFirst()).equals("Hi Console"), "free alias lost its reply");
+        check(plain(fixture.executeReply("discord").getFirst()).equals("Discord"), "discord did not register");
+        checkClash(fixture, config, "shop", "already registered");
+    }
+
+    private static void skipsDuplicateName(Fixture fixture) throws Exception {
+        String config = SHOP + SHOP.replace("\"shop\"", "\"SHOP\"").replace("\"buy\"", "\"market\"")
+                .replace("Hi <name>", "Market <name>") + DISCORD;
+        fixture.start(config);
+        check(plain(fixture.executeReply("shop").getFirst()).equals("Hi Console"), "duplicate hid the first command");
+        check(fixture.executeReply("buy").equals(fixture.executeReply("shop")), "buy did not keep the first reply");
+        check(plain(fixture.executeReply("market").getFirst()).equals("Market Console"), "duplicate lost its free alias");
+        check(plain(fixture.executeReply("discord").getFirst()).equals("Discord"), "discord did not register");
+        checkClash(fixture, config, "SHOP", "Duplicate");
+    }
+
+    private static void skipsDuplicateForeignName(Fixture fixture) throws Exception {
+        String config = SHOP + DISCORD.replace("name = \"discord\"", "name = \"SHOP\"\naliases = [\"market\"]");
+        fixture.start(config, "shop");
+        check(plain(fixture.executeReply("shop").getFirst()).equals("Foreign shop"), "foreign command was replaced");
+        check(plain(fixture.executeReply("buy").getFirst()).equals("Hi Console"), "first free alias lost its reply");
+        check(plain(fixture.executeReply("market").getFirst()).equals("Discord"), "second free alias lost its reply");
+        check(fixture.warnings.size() == 1 && fixture.warnings.getFirst().contains("already registered on the proxy: shop"),
+                "expected one warning identifying the foreign command: " + fixture.warnings);
+    }
+
+    private static void skipsReservedName(Fixture fixture) throws Exception {
+        String config = SHOP.replace("\"shop\"", "\"MINICOMMANDS\"") + DISCORD;
+        fixture.start(config);
+        check(plain(fixture.executeReply("buy").getFirst()).equals("Hi Console"), "reserved name lost its free alias");
+        check(plain(fixture.executeReply("discord").getFirst()).equals("Discord"), "discord did not register");
+        checkClash(fixture, config, "MINICOMMANDS", "Reserved");
+    }
+
+    private static void checkClash(Fixture fixture, String config, String label, String reason) throws Exception {
+        check(fixture.warnings.size() == 1, "expected one startup warning, got " + fixture.warnings);
+        String warning = fixture.warnings.getFirst();
+        check(warning.contains(label) && warning.contains(reason), "startup warning did not identify clash: " + warning);
+
+        var oldCommands = Map.copyOf(fixture.commands);
+        var oldReply = fixture.executeReply("buy");
+        fixture.write(config.replace("old.example.test", "new.example.test") + DISCORD.replace("discord", "website"));
+        fixture.warnings.clear();
+        var console = new Console();
+        check(fixture.reload(console) == 0, "reload accepted a clash");
+        check(console.text().size() == 1 && console.text().getFirst().contains(label)
+                && console.text().getFirst().contains(reason), "sender did not receive the clash: " + console.text());
+        check(fixture.warnings.size() == 1, "expected one reload warning, got " + fixture.warnings);
+        check(fixture.commands.equals(oldCommands), "rejected reload changed registrations");
+        check(fixture.executeReply("buy").equals(oldReply), "rejected reload changed replies");
+    }
+
+    private static void reloadsMessages(Fixture fixture) throws Exception {
+        String commands = SHOP + DISCORD.replace("en =", "es =");
+        fixture.start(commands);
+        checkMessages(fixture, "Unknown message gone",
+                "Failed to get message (No base translation specified for English?)", "Console");
+        fixture.write(commands + """
+                [messages]
+                unknown_message = "100%% sure there is no reply for %s"
+                missing_translation = "English reply unavailable"
+                console_name = "Proxy"
+                """);
+        check(fixture.reload(new Console()) == 1, "reload rejected messages");
+        checkMessages(fixture, "100% sure there is no reply for gone", "English reply unavailable", "Proxy");
+
+        fixture.write(commands + "\n[messages]\nconsole_name = 42\n");
+        check(fixture.reload(new Console()) == 0, "reload accepted a non-string message");
+        checkMessages(fixture, "100% sure there is no reply for gone", "English reply unavailable", "Proxy");
+
+        fixture.write(commands + "\n[messages]\nunknown_message = \"Broken %d\"\n");
+        check(fixture.reload(new Console()) == 0, "reload accepted an invalid unknown message format");
+        checkMessages(fixture, "100% sure there is no reply for gone", "English reply unavailable", "Proxy");
+
+        fixture.write(commands + "\n[messages]\nconsole_name = \"Operator\"\n");
+        check(fixture.reload(new Console()) == 1, "reload rejected partial messages");
+        checkMessages(fixture, "Unknown message gone",
+                "Failed to get message (No base translation specified for English?)", "Operator");
+    }
+
+    private static void startsWithInvalidMessages(Fixture fixture) throws Exception {
+        fixture.start(SHOP + DISCORD.replace("en =", "es =") + """
+                [messages]
+                unknown_message = "50% off %s"
+                missing_translation = 42
+                console_name = "Proxy"
+                """);
+        checkMessages(fixture, "Unknown message gone",
+                "Failed to get message (No base translation specified for English?)", "Proxy");
+        check(fixture.warnings.size() == 2 && fixture.warnings.getFirst().contains("messages.unknown_message")
+                && fixture.warnings.getLast().contains("messages.missing_translation"),
+                "startup warnings did not identify invalid message keys: " + fixture.warnings);
+
+        var console = new Console();
+        check(fixture.reload(console) == 0, "reload accepted the invalid messages");
+        check(console.text().getFirst().contains("messages.unknown_message"), "reload did not identify the invalid key");
+        checkMessages(fixture, "Unknown message gone",
+                "Failed to get message (No base translation specified for English?)", "Proxy");
+    }
+
+    private static void checkMessages(Fixture fixture, String unknown, String missingTranslation, String consoleName) {
+        var console = new Console();
+        ((RawCommand) fixture.commands.get("shop").command()).execute(new ReplyInvocation(console, "gone", ""));
+        check(console.text().equals(List.of(unknown)), "wrong unknown message: " + console.text());
+        check(plain(fixture.executeReply("discord").getFirst()).equals(missingTranslation), "wrong missing translation");
+        check(plain(fixture.executeReply("shop").getFirst()).equals("Hi " + consoleName), "wrong console name");
+    }
+
+    private static void logsStartupFailure(Fixture fixture) throws Exception {
+        Files.createDirectory(fixture.config);
+        fixture.plugin.onProxyInitialization(new ProxyInitializeEvent());
+        var failure = fixture.logs.stream().filter(record -> record.getLevel().equals(Level.SEVERE)).findFirst().orElseThrow();
+        check(failure.getThrown() instanceof IOException, "startup failure lost its stack trace");
+        check(failure.getMessage().contains("IOException"), "startup failure omitted the exception type");
+    }
+
+    private static void logsOnlyOwnedRemovals(Fixture fixture) throws Exception {
+        fixture.start(SHOP + DISCORD);
+        Files.delete(fixture.config);
+        var console = new Console();
+        check(fixture.reload(console) == 0, "reload accepted a missing file");
+        check(console.text().getFirst().contains("NoSuchFileException"), "reload failure omitted the exception type");
+        fixture.registerForeign("discord");
+        fixture.write(SHOP + DISCORD);
+        check(fixture.reload(new Console()) == 0, "reload accepted a foreign takeover");
+        fixture.commands.remove("buy");
+        fixture.write("# All commands disabled\n");
+        check(fixture.reload(new Console()) == 1, "reload could not remove old commands");
+        check(plain(fixture.executeReply("discord").getFirst()).equals("Foreign discord"), "unregistered a foreign command");
+        var removals = fixture.logs.stream().map(LogRecord::getMessage).filter(message -> message.startsWith("Unregistered")).toList();
+        check(removals.equals(List.of("Unregistered command shop")), "incorrect removal logs: " + removals);
     }
 
     private static String plain(Component component) {
@@ -191,8 +349,10 @@ public final class MiniCommandReloadTest {
     private static final class Fixture implements AutoCloseable {
         final Map<String, Registration> commands = new HashMap<>();
         final List<String> warnings = new ArrayList<>();
+        final List<LogRecord> logs = new ArrayList<>();
         private final Path directory = Files.createTempDirectory("reload-test-");
         private final Path config = directory.resolve("config.toml");
+        private final MiniCommand plugin;
 
         Fixture() throws IOException {
             var manager = stub(CommandManager.class, (_, method, args) -> switch (method.getName()) {
@@ -209,7 +369,10 @@ public final class MiniCommandReloadTest {
                     yield null;
                 }
                 case "hasCommand" -> registered((String) args[0]);
-                case "getCommandMeta" -> commands.get((String) args[0]).meta();
+                case "getCommandMeta" -> {
+                    var registration = commands.get((String) args[0]);
+                    yield registration == null ? null : registration.meta();
+                }
                 default -> throw new UnsupportedOperationException(method.getName());
             });
             var plugins = stub(PluginManager.class, (_, method, args) -> {
@@ -226,6 +389,7 @@ public final class MiniCommandReloadTest {
             logger.addHandler(new Handler() {
                 @Override
                 public void publish(LogRecord record) {
+                    logs.add(record);
                     if (record.getLevel().equals(Level.WARNING)) {
                         warnings.add(record.getMessage());
                     }
@@ -237,8 +401,21 @@ public final class MiniCommandReloadTest {
                 @Override
                 public void close() {}
             });
-            write(SHOP + DISCORD);
-            new MiniCommand(server, logger, directory).onProxyInitialization(new ProxyInitializeEvent());
+            plugin = new MiniCommand(server, logger, directory);
+        }
+
+        void start(String text, String... foreign) throws IOException {
+            write(text);
+            for (String alias : foreign) {
+                registerForeign(alias);
+            }
+            plugin.onProxyInitialization(new ProxyInitializeEvent());
+        }
+
+        void registerForeign(String alias) {
+            var meta = new MetaBuilder(alias).plugin(new Object()).build();
+            RawCommand command = invocation -> invocation.source().sendPlainMessage("Foreign " + alias);
+            commands.put(alias, new Registration(meta, command));
         }
 
         boolean registered(String alias) {
@@ -269,7 +446,7 @@ public final class MiniCommandReloadTest {
 
         @Override
         public void close() throws IOException {
-            Files.delete(config);
+            Files.deleteIfExists(config);
             Files.delete(directory);
         }
     }
