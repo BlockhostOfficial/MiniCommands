@@ -26,13 +26,15 @@ public class MiniCommandRegistration implements RawCommand {
         CommandSource source = invocation.source();
         String alias = invocation.alias();
 
-        if (!plugin.getCommandMap().containsKey(alias)) {
+        var config = plugin.getReplyConfig(alias);
+        var texts = config.messages();
+        var command = config.replies().get(alias);
+        if (command == null) {
             source.sendMessage(
-                    Component.text(String.format("Unknown message %s", alias), NamedTextColor.RED));
+                    Component.text(String.format(texts.unknownMessage(), alias), NamedTextColor.RED));
             return;
         }
 
-        var command = plugin.getCommandMap().get(alias);
         var server = "default";
         var locale = Locale.ENGLISH;
         var premium = true;
@@ -79,13 +81,12 @@ public class MiniCommandRegistration implements RawCommand {
         }
 
         if (messages == null) {
-            source.sendMessage(
-                    Component.text("Failed to get message (No base translation specified for English?)", NamedTextColor.RED));
+            source.sendMessage(Component.text(texts.missingTranslation(), NamedTextColor.RED));
             return;
         }
 
         for (var message : messages) {
-            var username = source instanceof Player player ? player.getUsername() : "Console";
+            var username = source instanceof Player player ? player.getUsername() : texts.consoleName();
 
             TagResolver resolver = Placeholder.parsed("name", username);
             if (plugin.getServer().getPluginManager().isLoaded("miniplaceholders")) {

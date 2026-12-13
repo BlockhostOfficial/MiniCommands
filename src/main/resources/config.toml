@@ -1,3 +1,11 @@
+[reload]
+success = "MiniCommands reloaded."
+
+[messages]
+unknown_message = "Unknown message %s"
+missing_translation = "Failed to get message (No base translation specified for English?)"
+console_name = "Console"
+
 [[commands]]
 name = "hello"
 
