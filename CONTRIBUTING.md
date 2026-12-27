@@ -25,9 +25,13 @@ On Windows, use `gradlew.bat` in place of `./gradlew` for Gradle commands.
 ## Verify your change
 
 ```bash
-./gradlew test spotlessCheck
-./gradlew build
+./gradlew reloadTest spotlessCheck
+./gradlew clean build
 ```
+
+The clean build checks both SpotBugs targets and runs all reload cases. The
+malformed-config test checks that failed reloads preserve registered names
+and the replies those names produced before the edit.
 
 Preserve configured command names, permission checks, and message formatting. Add focused tests for parsing and validation. Verify registration and permissions on a disposable Velocity proxy. The `runVelocity` task provides a local development proxy.
 

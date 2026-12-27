@@ -1,0 +1,8 @@
+<FindBugsFilter>
+    <!-- Velocity injects this shared logger. Copying it would lose the configured handlers. -->
+    <Match>
+        <Class name="net.blockhost.minicommands.MiniCommand"/>
+        <Field name="logger"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+</FindBugsFilter>

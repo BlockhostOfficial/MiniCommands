@@ -39,16 +39,16 @@ public class MiniCommandRegistration implements RawCommand {
         var locale = Locale.ENGLISH;
         var premium = true;
 
-        if (source instanceof Player) {
-            Optional<ServerConnection> potentialServer = ((Player) source).getCurrentServer();
+        if (source instanceof Player player) {
+            Optional<ServerConnection> potentialServer = player.getCurrentServer();
             if (potentialServer.isPresent()) {
                 server = potentialServer.get().getServerInfo().getName();
             }
 
-            var playerLocale = ((Player) source).getEffectiveLocale();
+            var playerLocale = player.getEffectiveLocale();
             if (playerLocale != null) locale = playerLocale.stripExtensions();
 
-            premium = ((Player) source).isOnlineMode();
+            premium = player.isOnlineMode();
         }
 
         if (!command.messages().containsKey(server)) {

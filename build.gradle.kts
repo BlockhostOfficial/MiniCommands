@@ -1,10 +1,10 @@
 plugins {
     base
     java
-    id("xyz.jpenilla.run-velocity") version "3.1.0"
-    id("com.diffplug.spotless") version "8.11.0"
+    id("xyz.jpenilla.run-velocity") version "3.2.0"
+    id("com.diffplug.spotless") version "8.12.0"
     id("net.ltgt.errorprone") version "5.2.0"
-    id("com.github.spotbugs") version "6.5.13"
+    id("com.github.spotbugs") version "6.5.15"
     id("org.openrewrite.rewrite") version "7.39.0"
 }
 
@@ -29,7 +29,7 @@ rewrite {
 }
 
 spotbugs {
-    ignoreFailures = true
+    excludeFilter = file("config/spotbugs-exclude.xml")
 }
 
 group = "net.blockhost"
@@ -48,15 +48,17 @@ java {
     }
 }
 
+val velocityApiVersion = "4.4.1"
+
 dependencies {
-    errorprone("com.google.errorprone:error_prone_core:2.52.0")
+    errorprone("com.google.errorprone:error_prone_core:2.54.0")
     spotbugs("com.github.spotbugs:spotbugs:4.10.5")
 
     rewrite("org.openrewrite.recipe:rewrite-static-analysis:2.41.1")
     rewrite("org.openrewrite.recipe:rewrite-migrate-java:3.42.1")
     rewrite("org.openrewrite.recipe:rewrite-rewrite:0.30.0")
 
-    val velocityApi = "com.velocitypowered:velocity-api:4.3.1"
+    val velocityApi = "com.velocitypowered:velocity-api:$velocityApiVersion"
     compileOnly(velocityApi)
     annotationProcessor(velocityApi)
     testImplementation(velocityApi)
@@ -72,6 +74,10 @@ val reloadTest = tasks.register<JavaExec>("reloadTest") {
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass = "net.blockhost.minicommands.MiniCommandReloadTest"
     systemProperty("java.io.tmpdir", temporaryDir.absolutePath)
+    // The clean task can remove this directory after Gradle configures the JVM.
+    doFirst {
+        temporaryDir.mkdirs()
+    }
 }
 
 tasks.test {
@@ -81,5 +87,5 @@ tasks.test {
 }
 
 tasks.runVelocity {
-    velocityVersion("4.3.1")
+    velocityVersion(velocityApiVersion)
 }
