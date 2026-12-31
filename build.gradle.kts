@@ -48,7 +48,7 @@ java {
     }
 }
 
-val velocityApiVersion = "4.4.1"
+val velocityApiVersion = "4.4.2"
 
 dependencies {
     errorprone("com.google.errorprone:error_prone_core:2.54.0")
